@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-曲线提取器 v10.0 - 红框识别版
+曲线提取器 v1.0.0
 
-改进：
+功能：
 1. 通过识别红色矩形框准确界定坐标轴范围的像素值
 2. 根据命令行给定的xmin,xmax,ymin,ymax进行正确的坐标映射
-3. 提高曲线提取精度
+3. 支持多种颜色曲线提取（红、蓝、绿、黄、青、品红、橙、紫、黑）
+4. 支持黑色曲线和虚线检测
+5. 支持自适应采样
 
 用法：
-  python curve_extractor_v10.py <图像文件> --xmin 0 --xmax 720 --xstep 90 --ymin 0 --ymax 2 --ystep 0.2 --samples 500
+  python curve_extractor.py <图像文件> --xmin 0 --xmax 720 --xstep 90 --ymin 0 --ymax 2 --ystep 0.2 --samples 500
 """
 
 import cv2
@@ -24,7 +26,7 @@ import argparse
 
 
 class CurveExtractor:
-    """曲线提取器类 - v10.0 红框识别版"""
+    """曲线提取器类 - v1.0.0"""
     
     def __init__(self, image_path, x_min, x_max, x_step, y_min, y_max, y_step, 
                  num_samples=100, adaptive_sampling=False):
@@ -184,6 +186,46 @@ class CurveExtractor:
         self.plot_right = self.width - 50
         self.plot_top = 50
         self.plot_bottom = self.height - 50
+    
+    def _filter_noise_regions(self, mask):
+        """使用连通区域分析过滤噪声区域"""
+        # 找到所有连通区域
+        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        
+        if num_labels <= 1:
+            return mask
+        
+        # 计算每个连通区域的面积和宽高比
+        areas = []
+        for i in range(1, num_labels):  # 跳过背景（标签0）
+            area = stats[i, cv2.CC_STAT_AREA]
+            width = stats[i, cv2.CC_STAT_WIDTH]
+            height = stats[i, cv2.CC_STAT_HEIGHT]
+            x = stats[i, cv2.CC_STAT_LEFT]
+            y = stats[i, cv2.CC_STAT_TOP]
+            centroid_y = centroids[i][1]
+            aspect_ratio = width / height if height > 0 else 0
+            areas.append((i, area, aspect_ratio, width, height, x, y, centroid_y))
+        
+        if not areas:
+            return mask
+        
+        # 找出面积最大的连通区域（主曲线）
+        areas.sort(key=lambda x: x[1], reverse=True)
+        max_area = areas[0][1]
+        
+        # 创建过滤后的掩码
+        filtered_mask = np.zeros_like(mask)
+        
+        for label_id, area, aspect_ratio, width, height, x, y, centroid_y in areas:
+            # 曲线的特征：
+            # 1. 面积较大（大于最大面积的5%）
+            # 2. 宽高比较大（水平方向延伸，>1.5）
+            
+            if area > max_area * 0.05 and aspect_ratio > 1.5:
+                filtered_mask[labels == label_id] = 255
+        
+        return filtered_mask
         
     def pixel_to_data(self, px, py):
         """将像素坐标转换为数据坐标"""
@@ -209,19 +251,20 @@ class CurveExtractor:
         return x_data, y_data
     
     def extract_curves_by_color(self):
-        """基于颜色提取曲线 - 改进版"""
+        """基于颜色提取曲线 - 改进版，支持黑色曲线和虚线"""
         print("\n【步骤2】提取曲线...")
         
         # 定义更精确的颜色范围（HSV）
         color_ranges = {
             'blue': [[(100, 120, 100), (130, 255, 255)]],
-            'green': [[(45, 100, 80), (75, 255, 255)]],  # 收紧绿色范围
+            'green': [[(45, 100, 80), (75, 255, 255)]],
             'yellow': [[(20, 120, 100), (35, 255, 255)]],
             'cyan': [[(85, 120, 100), (100, 255, 255)]],
             'magenta': [[(140, 120, 100), (170, 255, 255)]],
             'orange': [[(10, 120, 100), (20, 255, 255)]],
-            'purple': [[(135, 100, 100), (155, 255, 255)]],  # 收紧紫色范围
+            'purple': [[(135, 100, 100), (155, 255, 255)]],
             'red_curve': [[(0, 120, 100), (10, 255, 255)], [(170, 120, 100), (180, 255, 255)]],
+            'black': [[(0, 0, 0), (180, 100, 100)]],  # 黑色/深灰色：放宽范围以检测更多黑色曲线
         }
         
         # 颜色映射（用于绘图）
@@ -234,6 +277,7 @@ class CurveExtractor:
             'magenta': (1.0, 0.0, 1.0),
             'orange': (1.0, 0.65, 0.0),
             'purple': (0.5, 0.0, 0.5),
+            'black': (0.0, 0.0, 0.0),
         }
         
         # 创建绘图区域掩码
@@ -259,14 +303,38 @@ class CurveExtractor:
         for color_name, ranges in color_ranges.items():
             combined_mask = np.zeros((self.height, self.width), dtype=np.uint8)
             
-            for lower, upper in ranges:
-                lower = np.array(lower, dtype=np.uint8)
-                upper = np.array(upper, dtype=np.uint8)
-                color_mask = cv2.inRange(self.hsv_image, lower, upper)
-                combined_mask = cv2.bitwise_or(combined_mask, color_mask)
-            
-            # 应用绘图区域掩码
-            combined_mask = cv2.bitwise_and(combined_mask, plot_mask)
+            # 黑色曲线使用RGB颜色空间检测
+            if color_name == 'black':
+                # 使用RGB颜色空间检测黑色：R、G、B都很低
+                gray = cv2.cvtColor(self.original_image, cv2.COLOR_BGR2GRAY)
+                # 黑色像素：灰度值低于阈值（放宽到180）
+                black_mask = cv2.inRange(gray, 0, 180)
+                combined_mask = cv2.bitwise_and(black_mask, plot_mask)
+                
+                # 排除已经被其他颜色检测到的区域
+                # 创建其他颜色的掩码
+                other_colors_mask = np.zeros((self.height, self.width), dtype=np.uint8)
+                for other_name, other_ranges in color_ranges.items():
+                    if other_name != 'black' and other_name != 'red_curve':
+                        for lower, upper in other_ranges:
+                            lower = np.array(lower, dtype=np.uint8)
+                            upper = np.array(upper, dtype=np.uint8)
+                            other_mask = cv2.inRange(self.hsv_image, lower, upper)
+                            other_colors_mask = cv2.bitwise_or(other_colors_mask, other_mask)
+                # 膨胀其他颜色掩码，确保完全覆盖
+                kernel_dilate = np.ones((7, 7), np.uint8)
+                other_colors_mask = cv2.dilate(other_colors_mask, kernel_dilate, iterations=3)
+                # 排除其他颜色区域
+                combined_mask = cv2.bitwise_and(combined_mask, cv2.bitwise_not(other_colors_mask))
+            else:
+                for lower, upper in ranges:
+                    lower = np.array(lower, dtype=np.uint8)
+                    upper = np.array(upper, dtype=np.uint8)
+                    color_mask = cv2.inRange(self.hsv_image, lower, upper)
+                    combined_mask = cv2.bitwise_or(combined_mask, color_mask)
+                
+                # 应用绘图区域掩码
+                combined_mask = cv2.bitwise_and(combined_mask, plot_mask)
             
             # 排除红框区域（只对红色曲线）
             if color_name == 'red_curve':
@@ -275,10 +343,19 @@ class CurveExtractor:
             # 形态学操作 - 使用更小的核保持精度
             kernel = np.ones((2, 2), np.uint8)
             combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_OPEN, kernel)
-            combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_CLOSE, kernel)
+            
+            # 对于黑色曲线（可能是虚线），使用更大的核进行闭操作连接断开的部分
+            if color_name == 'black':
+                kernel_dashed = np.ones((1, 15), np.uint8)  # 水平方向的核，连接虚线段
+                combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_CLOSE, kernel_dashed)
+                
+                # 使用连通区域分析过滤噪声
+                combined_mask = self._filter_noise_regions(combined_mask)
+            else:
+                combined_mask = cv2.morphologyEx(combined_mask, cv2.MORPH_CLOSE, kernel)
             
             # 提取曲线点
-            points = self._extract_curve_points(combined_mask)
+            points = self._extract_curve_points(combined_mask, is_dashed=(color_name == 'black'))
             
             if len(points) > 10:
                 display_name = 'red' if color_name == 'red_curve' else color_name
@@ -290,36 +367,86 @@ class CurveExtractor:
                 for px, py in points:
                     x_data, y_data = self.pixel_to_data(px, py)
                     data_points.append((x_data, y_data))
+                
+                # 过滤掉Y值范围太小的曲线（可能是X轴附近的噪声线）
+                y_values = [p[1] for p in data_points]
+                y_range = max(y_values) - min(y_values) if y_values else 0
+                y_data_range = self.y_max - self.y_min
+                
+                # 如果Y值范围小于数据范围的2%，跳过这条曲线
+                if y_range < y_data_range * 0.02:
+                    print(f"  - 跳过 {display_name:8s} 曲线: Y范围太小 ({y_range:.4f})")
+                    continue
+                
                 self.curves[display_name] = data_points
                 
                 print(f"  ✓ 找到 {display_name:8s} 曲线: {len(points):4d} 个点")
         
         print(f"  共提取 {len(self.curves)} 条曲线")
     
-    def _extract_curve_points(self, mask):
-        """从掩码中提取曲线点 - 改进版，提高精度"""
+    def _extract_curve_points(self, mask, is_dashed=False):
+        """从掩码中提取曲线点 - 改进版，支持虚线，过滤竖直线和网格线"""
         points = cv2.findNonZero(mask)
         
         if points is None:
             return []
         
-        # 按X坐标分组
+        # 过滤网格线：统计每个Y坐标的点数，过滤掉点数过多的Y坐标（水平网格线）
+        y_count = {}
+        for pt in points:
+            py = int(pt[0][1])
+            if py not in y_count:
+                y_count[py] = 0
+            y_count[py] += 1
+        
+        # 找出可能的水平网格线（Y坐标对应的点数超过平均值的3倍）
+        avg_y_count = sum(y_count.values()) / len(y_count) if y_count else 0
+        grid_y_lines = set()
+        for py, count in y_count.items():
+            if count > avg_y_count * 3 and count > self.width * 0.3:  # 点数超过图像宽度的30%
+                grid_y_lines.add(py)
+        
+        # 过滤竖直线（误差区间线）：对于同一X坐标，如果Y值跨度太大，说明是竖直线
         x_to_y = {}
         for pt in points:
             px, py = int(pt[0][0]), int(pt[0][1])
+            # 跳过网格线上的点
+            if py in grid_y_lines:
+                continue
             if px not in x_to_y:
                 x_to_y[px] = []
             x_to_y[px].append(py)
         
+        # 过滤掉可能是竖直误差线的点
+        filtered_x_to_y = {}
+        for px, y_values in x_to_y.items():
+            y_min = min(y_values)
+            y_max = max(y_values)
+            y_span = y_max - y_min
+            
+            # 竖直误差线的特征：Y跨度大且点数多（密集的竖直线）
+            # 如果Y跨度大于图像高度的10%，且点数超过20个，可能是误差线
+            max_allowed_span = self.height * 0.10
+            if y_span > max_allowed_span and len(y_values) > 20:
+                # 检查是否是密集的竖直线（点数与Y跨度接近）
+                if len(y_values) > y_span * 0.5:  # 点数超过Y跨度的一半
+                    continue  # 这是竖直误差线，跳过这个X坐标
+            
+            filtered_x_to_y[px] = y_values
+        
         # 对每个X坐标，取Y值的中位数
         point_list = []
-        for px in sorted(x_to_y.keys()):
-            y_values = x_to_y[px]
+        for px in sorted(filtered_x_to_y.keys()):
+            y_values = filtered_x_to_y[px]
             median_y = int(np.median(y_values))
             point_list.append((px, median_y))
         
         if len(point_list) < 10:
             return point_list
+        
+        # 对于虚线，需要插值填补空缺
+        if is_dashed:
+            point_list = self._interpolate_dashed_line(point_list)
         
         # 使用更精确的平滑方法
         try:
@@ -330,7 +457,7 @@ class CurveExtractor:
             # 使用较小的窗口以保留曲线特征
             window_size = min(7, len(y_arr) // 2 * 2 + 1)
             if window_size >= 5:
-                y_smooth = savgol_filter(y_arr, window_size, 2)  # 降低多项式阶数以更好地拟合
+                y_smooth = savgol_filter(y_arr, window_size, 2)
                 smoothed_points = [(int(x_arr[i]), int(y_smooth[i])) for i in range(len(x_arr))]
             else:
                 smoothed_points = point_list
@@ -346,6 +473,41 @@ class CurveExtractor:
                 last_x = px
         
         return unique_points
+    
+    def _interpolate_dashed_line(self, point_list):
+        """对虚线进行插值，填补空缺的X坐标"""
+        if len(point_list) < 3:
+            return point_list
+        
+        # 获取X坐标范围
+        x_min = point_list[0][0]
+        x_max = point_list[-1][0]
+        
+        # 检查是否有大的空缺（虚线特征）
+        x_coords = [p[0] for p in point_list]
+        gaps = []
+        for i in range(1, len(x_coords)):
+            gaps.append(x_coords[i] - x_coords[i-1])
+        
+        # 如果最大空缺大于平均空缺的3倍，认为是虚线
+        if gaps:
+            max_gap = max(gaps)
+            avg_gap = sum(gaps) / len(gaps)
+            
+            if max_gap > avg_gap * 3:
+                # 使用线性插值填补空缺
+                x_arr = np.array([p[0] for p in point_list])
+                y_arr = np.array([p[1] for p in point_list])
+                
+                # 生成完整的X坐标序列
+                x_new = np.arange(x_min, x_max + 1, 1)
+                
+                # 线性插值
+                y_new = np.interp(x_new, x_arr, y_arr)
+                
+                return [(int(x_new[i]), int(y_new[i])) for i in range(len(x_new))]
+        
+        return point_list
     
     def resample_curve(self, points):
         """重采样曲线点"""
@@ -524,6 +686,7 @@ class CurveExtractor:
             'magenta': (255, 0, 255),
             'orange': (0, 165, 255),
             'purple': (255, 0, 128),
+            'black': (0, 0, 0),
         }
         
         for color_name, points in self.curves_raw.items():
@@ -655,12 +818,12 @@ class CurveExtractor:
 
 def main():
     parser = argparse.ArgumentParser(
-        description='曲线提取器 v10.0 - 红框识别版',
+        description='曲线提取器 v1.0.0',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
-  python curve_extractor_v10.py fig1.png --xmin 4 --xmax 5 --xstep 0.25 --ymin -1 --ymax 5 --ystep 1
-  python curve_extractor_v10.py fig2.png --xmin 0 --xmax 720 --xstep 90 --ymin 0 --ymax 2 --ystep 0.2 --samples 500
+  python curve_extractor.py fig1.png --xmin 4 --xmax 5 --xstep 0.25 --ymin -1 --ymax 5 --ystep 1
+  python curve_extractor.py fig2.png --xmin 0 --xmax 720 --xstep 90 --ymin 0 --ymax 2 --ystep 0.2 --samples 500
         """
     )
     
