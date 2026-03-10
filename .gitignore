@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+ENV/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Output files (keep input images)
+*_extraction_vis.png
+*_reproduced.png
+*.dat
+*_report.txt
+
+# pip.ini (local config)
+pip.ini
